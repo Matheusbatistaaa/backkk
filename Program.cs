@@ -78,22 +78,34 @@ builder.Services.AddSingleton<ImagePreprocessingService>();
 builder.Services.AddSingleton(sp =>
 {
     var baseDir = AppContext.BaseDirectory;
-    var physioPath = Path.Combine(baseDir, "ML", "perceptai_physio.onnx");
-    var emotionPath = Path.Combine(baseDir, "ML", "perceptai_emotion.onnx");
+    var cwd = Directory.GetCurrentDirectory();
 
-    if (!File.Exists(physioPath))
+    string Resolve(string file)
     {
-        physioPath = Path.Combine(Directory.GetCurrentDirectory(), "ML", "perceptai_physio.onnx");
+        var path = Path.Combine(baseDir, "ML", file);
+        return File.Exists(path) ? path : Path.Combine(cwd, "ML", file);
     }
-    if (!File.Exists(emotionPath))
+
+    var useDemoModel = builder.Configuration.GetValue<bool>("DetectionSettings:UseDemoModel");
+    var physioPath = Resolve("perceptai_physio.onnx");
+    var emotionPath = useDemoModel
+        ? Resolve("perceptai_emotion_demo.onnx")
+        : Resolve("perceptai_emotion.onnx");
+
+    var isDemoModel = useDemoModel;
+    if (useDemoModel && !File.Exists(emotionPath))
     {
-        emotionPath = Path.Combine(Directory.GetCurrentDirectory(), "ML", "perceptai_emotion.onnx");
+        Console.WriteLine(
+            "[ModelLoader] perceptai_emotion_demo.onnx nao encontrado; usando o modelo emocional antigo.");
+        emotionPath = Resolve("perceptai_emotion.onnx");
+        isDemoModel = false;
     }
+
     if (!File.Exists(physioPath) || !File.Exists(emotionPath))
     {
         throw new FileNotFoundException($"ONNX models not found. Physio: '{physioPath}', Emotion: '{emotionPath}'.");
     }
-    return new ModelLoader(physioPath, emotionPath);
+    return new ModelLoader(physioPath, emotionPath, isDemoModel);
 });
 builder.Services.AddSingleton<EmotionDetectionService>();
 builder.Services.AddScoped<SupabaseService>();

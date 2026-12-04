@@ -40,6 +40,11 @@ launchSettings.json
 ML/model.onnx
 ML/model.onnx.data
 
+ML/perceptai_emotion_demo.backup.*
+ML/perceptai_emotion_demo.v2.*
+ML/perceptai_emotion_demo.v3.*
+ML/perceptai_mobilenetv2.onnx.data
+
 # Debug images
 test-images/
 

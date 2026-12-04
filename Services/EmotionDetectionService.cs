@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text.Json;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using PerceptAI.API.ML;
@@ -20,6 +22,8 @@ namespace PerceptAI.API.Services
     public class EmotionDetectionService
     {
         private readonly ModelLoader _modelLoader;
+        private readonly bool _demoMode;
+        private readonly string[] _demoClasses;
 
         // Mapeamento do modelo fisiológico (2 classes): 0: acordado, 1: dormindo
         private readonly string[] _physioClasses = { "acordado", "dormindo" };
@@ -30,9 +34,45 @@ namespace PerceptAI.API.Services
         // Mapeamento legado (8 classes) para compatibilidade
         private readonly string[] _legacyEmotions = { "dor", "enjoo", "medo", "sono", "tristeza", "neutro", "acordado", "dormindo" };
 
+        // Probabilidade mínima de "dormindo" para o modo demo trocar o estado fisiológico
+        private const float DemoPhysioSleepThreshold = 0.80f;
+
         public EmotionDetectionService(ModelLoader modelLoader)
         {
             _modelLoader = modelLoader;
+            _demoMode = modelLoader.IsDemoModel;
+            _demoClasses = _demoMode ? LoadDemoClasses(modelLoader.EmotionModelPath) : _emotionClasses;
+        }
+
+        /// <summary>
+        /// Lê a ordem dos rótulos ao lado do ONNX demo (gerado pelo train_emotion.py).
+        /// Assim o treino pode ter qualquer conjunto de emoções sem alterar o C#.
+        /// </summary>
+        private string[] LoadDemoClasses(string modelPath)
+        {
+            var labelsPath = Path.ChangeExtension(modelPath, ".labels.json");
+            try
+            {
+                if (File.Exists(labelsPath))
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(labelsPath));
+                    if (doc.RootElement.TryGetProperty("classes", out var classes) &&
+                        classes.ValueKind == JsonValueKind.Array)
+                    {
+                        var list = classes.EnumerateArray()
+                            .Where(e => e.ValueKind == JsonValueKind.String)
+                            .Select(e => e.GetString()!)
+                            .ToArray();
+                        if (list.Length > 0) return list;
+                    }
+                }
+                Console.WriteLine($"[EmotionDetectionService] Labels do modelo demo ausentes em '{labelsPath}'; usando classes padrão.");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[EmotionDetectionService] Falha ao ler labels do modelo demo: {ex.Message}");
+            }
+            return _emotionClasses;
         }
 
         /// <summary>
@@ -49,7 +89,7 @@ namespace PerceptAI.API.Services
             var inputTensor = new DenseTensor<float>(normalizedData, new[] { 1, 3, 224, 224 });
             var inputs = new List<NamedOnnxValue>
             {
-                NamedOnnxValue.CreateFromTensor("images", inputTensor)
+                NamedOnnxValue.CreateFromTensor("input", inputTensor)
             };
 
             using var results = session.Run(inputs);
@@ -137,6 +177,12 @@ namespace PerceptAI.API.Services
         /// </summary>
         public DualStateResult AnalyzeDualState(float[] normalizedData)
         {
+            // Modo demo: modelo emocional treinado com rostos da equipe, sem heurísticas antigas
+            if (_demoMode)
+            {
+                return AnalyzeDemoModel(normalizedData);
+            }
+
             // Tenta usar os 2 modelos novos primeiro
             if (_modelLoader.PhysioSession != null && _modelLoader.EmotionSession != null)
             {
@@ -156,16 +202,22 @@ namespace PerceptAI.API.Services
 
         /// <summary>
         /// Analisa usando os 2 modelos separados (fisiológico + emocional).
+        /// Ambos os modelos output 8 classes (formato legado):
+        /// 0: dor, 1: enjoo, 2: medo, 3: sono, 4: tristeza, 5: neutro, 6: acordado, 7: dormindo
         /// </summary>
         private DualStateResult AnalyzeDualStateWithTwoModels(float[] normalizedData)
         {
             // Passo 1: Modelo Fisiológico - determina se está acordado ou dormindo
             var physioProbs = GetProbabilities(normalizedData, _modelLoader.PhysioSession);
-            float pAcordado = physioProbs[0];  // índice 0
-            float pDormindo = physioProbs[1];  // índice 1
+            // Physio model outputs 8 classes (legacy format), indices 6=acordado, 7=dormindo
+            float pAcordado = physioProbs.Length > 6 ? physioProbs[6] : 0f;
+            float pDormindo = physioProbs.Length > 7 ? physioProbs[7] : 0f;
 
             // Passo 2: Modelo Emocional - sempre executa para obter probabilidades emocionais
-            var emotionProbs = GetProbabilities(normalizedData, _modelLoader.EmotionSession, _emotionTemperatures);
+            var emotionProbsFull = GetProbabilities(normalizedData, _modelLoader.EmotionSession, _emotionTemperatures);
+            // Emotion model outputs 8 classes (legacy format), take first 6 for emotions
+            var emotionProbs = new float[6];
+            Array.Copy(emotionProbsFull, emotionProbs, 6);
 
             // DEBUG: Log all emotion probabilities
             Console.WriteLine($"[EmotionDetectionService] Physio: acordado={pAcordado:F4}, dormindo={pDormindo:F4}");
@@ -388,6 +440,64 @@ namespace PerceptAI.API.Services
         }
 
         /// <summary>
+        /// Modo demo: usa apenas o modelo emocional de 6 classes treinado com rostos da equipe.
+        /// Sem temperaturas, bias ou heurísticas fisiológicas — retorna a emoção de maior probabilidade.
+        /// </summary>
+        private DualStateResult AnalyzeDemoModel(float[] normalizedData)
+        {
+            var probs = GetProbabilities(normalizedData, _modelLoader.EmotionSession);
+
+            int sleepIdx = -1;
+            int bestEmotion = -1;
+            for (int i = 0; i < probs.Length && i < _demoClasses.Length; i++)
+            {
+                if (_demoClasses[i] == "dormindo") sleepIdx = i;
+                else if (bestEmotion < 0 || probs[i] > probs[bestEmotion]) bestEmotion = i;
+            }
+
+            float pSleep = sleepIdx >= 0 ? probs[sleepIdx] : 0f;
+            // "dormindo" é estado fisiológico, não emoção: só assume sono com confiança alta,
+            // para poses com olhos caídos (ex.: tristeza) não virarem "dormindo".
+            bool dormindo = pSleep >= DemoPhysioSleepThreshold;
+
+            if (dormindo)
+            {
+                return new DualStateResult
+                {
+                    EstadoFisiologico = "dormindo",
+                    ConfiancaFisiologica = pSleep,
+                    EstadoEmocional = null,
+                    ConfiancaEmocional = null,
+                    PrimaryEmotion = "dormindo",
+                    PrimaryConfidence = pSleep
+                };
+            }
+
+            if (bestEmotion < 0)
+            {
+                return new DualStateResult
+                {
+                    EstadoFisiologico = "acordado",
+                    ConfiancaFisiologica = 1f - pSleep,
+                    EstadoEmocional = "neutro",
+                    ConfiancaEmocional = null,
+                    PrimaryEmotion = "neutro",
+                    PrimaryConfidence = 0f
+                };
+            }
+
+            return new DualStateResult
+            {
+                EstadoFisiologico = "acordado",
+                ConfiancaFisiologica = 1f - pSleep,
+                EstadoEmocional = _demoClasses[bestEmotion],
+                ConfiancaEmocional = probs[bestEmotion],
+                PrimaryEmotion = _demoClasses[bestEmotion],
+                PrimaryConfidence = probs[bestEmotion]
+            };
+        }
+
+        /// <summary>
         /// Analisa usando o modelo legado (único com 8 classes).
         /// Mantido para compatibilidade durante transição.
         /// </summary>
@@ -482,6 +592,15 @@ namespace PerceptAI.API.Services
         /// </summary>
         public Dictionary<string, float> GetAllProbabilities(float[] normalizedData)
         {
+            if (_demoMode)
+            {
+                var demoProbs = GetProbabilities(normalizedData, _modelLoader.EmotionSession);
+                var demoDict = new Dictionary<string, float>();
+                for (int i = 0; i < _demoClasses.Length && i < demoProbs.Length; i++)
+                    demoDict[_demoClasses[i]] = demoProbs[i];
+                return demoDict;
+            }
+
             // Se estiver usando os 2 modelos novos, retorna ambos
             if (_modelLoader.PhysioSession != null && _modelLoader.EmotionSession != null)
             {
